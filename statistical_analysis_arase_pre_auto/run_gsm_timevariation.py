@@ -19,7 +19,8 @@ from batch_arase import (
 NOTEBOOK = ROOT / 'statistical_analysis_arase/Arase_GSM_timevariation.ipynb'
 EB_PLOTS = ('EB_GSM.png', 'EB_GSM_filtered.png')
 RESIDUAL_PLOTS = ('EB_GSM_deltaB_T89_Kp0.png', 'EB_GSM_filtered_deltaB_T89_Kp0.png')
-PLOTS = EB_PLOTS + RESIDUAL_PLOTS
+VDH_PLOT = 'EB_VDH_filtered_ExB_T89_Kp0.png'
+PLOTS = EB_PLOTS + RESIDUAL_PLOTS + (VDH_PLOT,)
 NO_SAMPLES = {
     'No valid B64 DSI samples after quality filtering',
     'No B64 DSI segment survived spin-tone removal',
@@ -43,6 +44,12 @@ def analysis_cells():
         if c['id'] == 't89-plot-gsm':
             # Reuse the angle calculation, before the notebook selects its first segment.
             code.append((c['id'], s[:s.index('\nda_alpha_T89 = ')]))
+            continue
+        if c['id'] == 'vdh-filtered-diagnostics':
+            code.append((c['id'], s[:s.index('\nds_vdh_diagnostics = ')]))
+            continue
+        if c['id'] == 'vdh-filtered-diagnostics-plot':
+            code.append((c['id'], s))
             break
         if c['id'] in ('92d1cfb4', '2d204d31', '32241b8c', 'plot-gsm-filtered'):
             continue
@@ -58,7 +65,36 @@ def analysis_cells():
     return code
 
 
-def make_plots(ns, directory):
+def make_vdh_plot(ns, directory, left, right, plot_source):
+    import matplotlib.pyplot as plt
+    import numpy as np
+    import xarray as xr
+
+    parts = []
+    count = 0
+    for observed, model, residual in zip(ns['ds_EB64_gsm_filtered_segs'],
+                                         ns['ds_delta_B_gsm_filtered_segs'],
+                                         ns['ds_delta_B_vdh_filtered_segs'], strict=True):
+        data = ns['filtered_vdh_diagnostics'](observed, model, residual).sel(time=slice(left, right))
+        if not data.sizes['time']:
+            continue
+        count += int(np.isfinite(data.to_array()).all('variable').sum())
+        times = data.time.values
+        gaps = np.flatnonzero(np.diff(times) > np.timedelta64(23437500, 'ns'))
+        # A NaN row breaks all plotted lines across gaps and between segments.
+        separators = times[gaps] + np.timedelta64(1, 'ns')
+        if parts:
+            separators = np.append(separators, times[0] - np.timedelta64(1, 'ns'))
+        parts.append(data.reindex(time=np.sort(np.concatenate((times, separators)))))
+    if not parts:
+        raise NoData('No VDH samples in the display interval')
+    context = dict(ns, plt=plt, ds_vdh_diagnostics=xr.concat(parts, dim='time'),
+                   time_range_plot=(left, right), path_base_save_plot_0=directory)
+    exec(compile(plot_source, f'{NOTEBOOK.name}#vdh-filtered-diagnostics-plot', 'exec'), context)
+    return count
+
+
+def make_plots(ns, directory, vdh_plot_source):
     import matplotlib.pyplot as plt
     import numpy as np
     import xarray as xr
@@ -135,6 +171,7 @@ def make_plots(ns, directory):
         fig.savefig(directory / name)
         plt.close(fig)
         counts[name] = count
+    counts[VDH_PLOT] = make_vdh_plot(ns, directory, left, right, vdh_plot_source)
     return counts
 
 
@@ -158,13 +195,17 @@ def process_event(job):
             os.chdir(ROOT)
             os.environ['SPEDAS_DATA_DIR'] = str(cache)
             with (directory / 'gsm_timevariation.log').open('w') as log, contextlib.redirect_stdout(log):
-                for cell_id, source in analysis_cells():
+                *science_cells, (plot_id, vdh_plot_source) = analysis_cells()
+                if plot_id != 'vdh-filtered-diagnostics-plot':
+                    raise ValueError('Missing notebook VDH diagnostics plot cell')
+                for cell_id, source in science_cells:
                     exec(compile(source, f'{NOTEBOOK.name}#{cell_id}', 'exec'), ns)
                 with TemporaryDirectory(dir=directory) as tmp:
                     staging = Path(tmp)
-                    counts = make_plots(ns, staging)
+                    counts = make_plots(ns, staging, vdh_plot_source)
                     status['valid_theta_samples'] = {name: counts[name] for name in EB_PLOTS}
                     status['valid_residual_samples'] = {name: counts[name] for name in RESIDUAL_PLOTS}
+                    status['valid_vdh_diagnostic_samples'] = counts[VDH_PLOT]
                     for name in PLOTS:
                         (staging / name).replace(directory / name)
             status['status'] = 'complete'
@@ -218,6 +259,8 @@ def main():
         for item, directory, *_ in jobs:
             print(item['range_id'], directory)
         return 0
+    if jobs and args.workers > 1:
+        import spacepy  # Initialize the shared SpacePy config before starting workers.
     failures = 0
     with ProcessPoolExecutor(max_workers=args.workers) as executor:
         for directory, result in executor.map(process_event, jobs):
