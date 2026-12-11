@@ -182,4 +182,75 @@ def trace_arase_chunk(
     return indices, result
 
 
-__all__ = ["initialize_t04_worker", "trace_arase_chunk"]
+def gsm_z0_crossings(path):
+    """Return distinct intersections of the GSM path with Z=0 in R_E."""
+    path = np.asarray(path, dtype=float)
+    finite = np.isfinite(path).all(axis=1)
+    vertices = path[finite & (path[:, 2] == 0), :2]
+    z0, z1 = path[:-1, 2], path[1:, 2]
+    changes = finite[:-1] & finite[1:] & (z0 * z1 < 0)
+    a, b = path[:-1][changes], path[1:][changes]
+    fraction = -a[:, 2] / (b[:, 2] - a[:, 2])
+    points = np.concatenate([vertices, a[:, :2] + fraction[:, None] * (b[:, :2] - a[:, :2])])
+    unique = []
+    for point in points:
+        if not any(np.allclose(point, previous, rtol=0, atol=1e-10) for previous in unique):
+            unique.append(point)
+    return np.asarray(unique).reshape(-1, 2)
+
+
+
+def trace_orbit_timestamp(task, *, geopack=None):
+    """Trace both directions for each model at one UTC time.
+
+    The task contains only picklable inputs. Keep full paths only at midpoint;
+    report crossings and branch statuses to the parent for all other times.
+    """
+    index, timestamp, xyz, model_parameters, keep_path = task
+    t = pd.Timestamp(timestamp)
+    records = {}
+    valid = [(model, parmod) for model, parmod in model_parameters.items()
+             if np.isfinite(xyz).all() and np.isfinite(parmod).all()]
+    if not valid:
+        return index, records
+    if geopack is None:
+        if _WORKER_GEOPACK is None:
+            initialize_t04_worker()
+        geopack = _WORKER_GEOPACK
+    for model, parmod in valid:
+        result = {}
+        records[model] = result
+        branches = []
+        try:
+            geopack.recalc(t.value / 1e9)
+            for direction, label in [(1, "status_plus"), (-1, "status_minus")]:
+                _, _, _, x, y, z, status = geopack.trace_vectorized(
+                    *xyz, dir=direction, parmod=parmod, exname=model, inname="igrf",
+                    r0=1.015, rlim=30.0, maxloop=5000, return_full_path=True,
+                    strict_scalar_models=False,
+                )
+                result[label] = status
+                branches.append(np.column_stack((x, y, z)))
+            if (result["status_plus"] not in (0, 1)
+                    or result["status_minus"] not in (0, 1)
+                    or any(len(path) < 2 for path in branches)):
+                result["state"] = "incomplete trace"
+                continue
+        except (ValueError, RuntimeError, ArithmeticError) as exc:
+            result.update(state="trace failed", error=str(exc))
+            continue
+        path = np.concatenate([branches[1][::-1], branches[0][1:]])
+        if not np.isfinite(path).all():
+            result["state"] = "incomplete trace"
+            continue
+        if keep_path:
+            result["representative"] = path
+        crossings = gsm_z0_crossings(path)
+        result["crossings"] = crossings
+        result["state"] = {0: "no crossing", 1: "unique crossing"}.get(
+            len(crossings), "multiple crossings"
+        )
+    return index, records
+
+
+__all__ = ["initialize_t04_worker", "trace_arase_chunk", "trace_orbit_timestamp", "gsm_z0_crossings"]

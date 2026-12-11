@@ -1,5 +1,6 @@
 """FAC wavelet spectra and magnetic polarization in the plane normal to B0."""
 
+from .arase_performance import timed
 import numpy as np
 from scipy.ndimage import uniform_filter1d
 from scipy.signal import fftconvolve
@@ -59,6 +60,7 @@ def pair_diagnostics(power_e, power_b, cross):
     return ratio, phase, coherence
 
 
+@timed('magnetic_svd_and_projection')
 def project_magnetic_axes(power_e, power_b, cross_e, cross_b, cross_eb, b_hat, spin_hat,
                           *, min_anisotropy=None, max_qb=1., max_noise_gain_squared=None):
     """Project smoothed spectra onto the minimum and maximum magnetic variance axes."""
