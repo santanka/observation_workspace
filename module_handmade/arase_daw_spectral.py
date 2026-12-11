@@ -80,6 +80,7 @@ def frequency_jacobian(freq, k, used):
     return np.where(valid & ~fold & ~unstable & (jacobian > 0) & np.isfinite(jacobian), jacobian, np.nan), fold, unstable
 
 
+@timed('spectral_psd_and_jacobian')
 def prepare_spectra(detail, sources, state, config):
     used = detail.used.values
     shape = used.shape
@@ -117,6 +118,7 @@ def prepare_spectra(detail, sources, state, config):
     return components, converted, fields['EB_phase_primed'], flux, jac_normalized, fold, unstable
 
 
+@timed('spectral_ols_moments')
 def _block_moments(x, y, block, n_blocks):
     x0, y0 = x.mean(), y.mean()
     xx, yy = x - x0, y - y0
@@ -125,6 +127,7 @@ def _block_moments(x, y, block, n_blocks):
     return moments, (x0, y0)
 
 
+@timed('spectral_ols_solution')
 def _linear_fit(moments, origin, minimum):
     n, sx, sy, sxx, sxy, syy = np.moveaxis(moments, -1, 0)
     x0, y0 = origin
@@ -173,6 +176,7 @@ def fsc_name(name):
                           if name == old or name.startswith(old + '_')), name)
 
 
+@timed('spectral_dataset_population')
 def _store_fit(ds, record, status, pos, config, prefix=''):
     name = fsc_name if prefix else lambda key: key
     keys = FSC_METRICS if prefix else METRICS
@@ -189,20 +193,28 @@ def _store_fit(ds, record, status, pos, config, prefix=''):
 
 def _fit_one(wave, values, mask, widths, blocks, draws, nominal_seconds, config):
     record = {key: np.nan for key in METRICS}
-    valid = mask & np.isfinite(values) & (values > 0) & np.isfinite(wave) & (wave > 0)
-    n = int(valid.sum())
-    record['n_bins'] = n
-    record['n_times'] = int(valid.any(axis=1).sum())
-    record['effective_time_sec'] = widths[valid.any(axis=1)].sum()
-    record['coverage'] = record['effective_time_sec'] / nominal_seconds
-    k = wave[valid]
-    distinct = np.unique(k).size
-    record['n_distinct_wave_numbers'] = distinct
-    if n:
-        record.update(wave_number_min=k.min(), wave_number_max=k.max(),
-                      log_wave_number_span=np.log10(k.max()) - np.log10(k.min()))
-    n_blocks = draws.shape[1]
-    record['bootstrap_n_blocks'] = np.unique(blocks[np.nonzero(valid)[0]]).size
+    with measure('spectral_regression_mask'):
+        valid = mask & np.isfinite(values) & (values > 0) & np.isfinite(wave) & (wave > 0)
+    with measure('spectral_regression_support'):
+        # One traversal of the native mask yields ordered time and frequency indices.
+        t, f = np.nonzero(valid)
+        n = len(t)
+        occupied = valid.any(axis=1)
+        record['n_bins'] = n
+        record['n_times'] = int(occupied.sum())
+        record['effective_time_sec'] = widths[occupied].sum()
+        record['coverage'] = record['effective_time_sec'] / nominal_seconds
+        support = blocks[t]
+        n_blocks = draws.shape[1]
+        record['bootstrap_n_blocks'] = np.unique(blocks[occupied]).size
+    with measure('spectral_numpy_gather'):
+        k = wave[t, f]
+        distinct = np.unique(k).size
+        record['n_distinct_wave_numbers'] = distinct
+        if n:
+            low,high = k.min(),k.max()
+            record.update(wave_number_min=low,wave_number_max=high,
+                          log_wave_number_span=np.log10(high)-np.log10(low))
     record['bootstrap_block_sec'] = config.bootstrap_block_sec
     record['bootstrap_n_requested'] = len(draws)
     record['bootstrap_n_valid'] = 0
@@ -210,8 +222,7 @@ def _fit_one(wave, values, mask, widths, blocks, draws, nominal_seconds, config)
     flag = 'insufficient_bins' if n < config.min_bins else 'degenerate_wave_numbers'
     boot = np.full((len(draws), 2), np.nan)
     if n >= config.min_bins and distinct > 1:
-        moments, origin = _block_moments(np.log10(k), np.log10(values[valid]),
-                                         blocks[np.nonzero(valid)[0]], n_blocks)
+        moments, origin = _block_moments(np.log10(k), np.log10(values[t, f]), support, n_blocks)
         fit = _linear_fit(moments.sum(axis=0), origin, config.min_bins)
         if np.isfinite(fit[:2]).all():
             flag = 'success'
@@ -228,7 +239,8 @@ def _fit_one(wave, values, mask, widths, blocks, draws, nominal_seconds, config)
                         for key, samples in zip(('log10_X0', 'kappa'), boot[good].T):
                             record[f'{key}_bootstrap_mean'] = samples.mean()
                             record[f'{key}_bootstrap_std'] = samples.std(ddof=1) if count > 1 else np.nan
-                            percentiles = np.percentile(samples, [p for _, p in QUANTILES])
+                            with measure('spectral_quantiles'):
+                                percentiles = np.percentile(samples, [p for _, p in QUANTILES])
                             record.update({f'{key}_bootstrap_{q}': val for (q, _), val in zip(QUANTILES, percentiles)})
                     if count > 1:
                         covariance = np.cov(boot[good].T)
@@ -238,6 +250,7 @@ def _fit_one(wave, values, mask, widths, blocks, draws, nominal_seconds, config)
     return record, flag, boot
 
 
+@timed('spectral_paired_diagnostics')
 def _paired(left, right):
     good = np.isfinite(left) & np.isfinite(right)
     n = good.sum()
@@ -246,6 +259,7 @@ def _paired(left, right):
             *(np.percentile(delta, [p for _, p in QUANTILES]) if n else np.full(len(QUANTILES), np.nan))]
 
 
+@timed('spectral_dataset_initialization')
 def _empty(config, status):
     dims = tuple(AXES)
     shape = tuple(map(len, AXES.values()))
@@ -301,6 +315,7 @@ def _empty(config, status):
     return ds
 
 
+@timed('spectral_selection_mask')
 def spectral_selection(detail, config):
     codes = detail.regime_at_time.values[:, None]
     kaw = (codes == daw.HIGH) | (codes == daw.LOW)

@@ -10,6 +10,7 @@ import numpy as np
 from matplotlib.lines import Line2D
 from matplotlib.ticker import FixedLocator, FuncFormatter, MaxNLocator, NullFormatter
 
+from .arase_performance import timed
 from .arase_daw_spectral import AXES, FSC_METRICS, SpectralConfig, fsc_name
 from .arase_daw_products import window_directory, window_title
 from .arase_daw_plots import DIAGNOSTIC_STYLE as STYLE
@@ -38,6 +39,7 @@ def _math_number(value):
     return rf'{coefficient}\times10^{{{int(power)}}}' if exponent else short
 
 
+@timed('spectral_fit_curve')
 def _curve(ax, wave, values, fit, mask, color, boot, *, matched):
     mask = mask & np.isfinite(wave) & (wave > 0) & np.isfinite(values) & (values > 0)
     keep = np.flatnonzero(mask)

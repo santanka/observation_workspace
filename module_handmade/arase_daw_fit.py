@@ -48,7 +48,7 @@ def _initial_daw_scale_mask(regime, xt, zt, rhoi, rhoe, de, options):
     return lower & valid_scales & (xt <= options['electron_scale_max'] * (rhoi / rhoe))
 
 
-def _prepare_models(state, xt, ratio, *, options):
+def _aw_model_geometry(state, xt, options):
     me = options['electron_mass_kg']
     rhoi = state.ion_thermal_speed / (2 * np.pi * state.ion_cycl_freq_Hz)
     rhoe = rhoi * np.sqrt(state.temp_electron_eV * me / (state.temp_ion_eV * state.ion_mass_kg))
@@ -60,6 +60,12 @@ def _prepare_models(state, xt, ratio, *, options):
     yt = xt * (de / rhoi)
     zt = np.maximum(xt, yt)
     aw_k = xr.where(regime == IAW, zt, xt)
+    return regime, aw_k, aw_limit, rhoi, rhoe, de, zt
+
+
+def _prepare_models(state, xt, ratio, *, options):
+    regime, aw_k, aw_limit, rhoi, rhoe, de, zt = _aw_model_geometry(state, xt, options)
+    me = options['electron_mass_kg']
     aw = _constant_aw_fit(np.log10(ratio).where(aw_k <= aw_limit), xt.freq, options['aw_min_bins'])
     accepted = aw.fit_valid & (aw.log_rmse <= options['aw_rmse_dex']) & np.isfinite(aw.v_A_fit) & (aw.v_A_fit > 0)
     within = _initial_daw_scale_mask(regime, xt, zt, rhoi, rhoe, de, options)
