@@ -42,7 +42,7 @@ def residual_stats(r, times):
                             np.divide(mean**2,square,out=np.full(3,np.nan),where=square>0),temporal))
 
 
-def compare_window(data, codes, widths, aw, ref_mask, options, thresholds, duration, elapsed, config, spectral):
+def compare_window(data, codes, widths, aw, ref_mask, options, thresholds, duration, elapsed, config, spectral, *, methods=METHODS, modes=('fixed_turnover','independent_turnover'), profiles=False):
     grid=kaw._epsilon_grid(options['epsilon_max'])
     base=data.within_taylor_range & data.geometry_valid & data.coherence_valid & data.above_magnetic_noise_floor
     base=(base & data.plasma_input_valid & np.isfinite(data.observed_ratio) & np.isfinite(data.x_taylor)).values
@@ -52,8 +52,8 @@ def compare_window(data, codes, widths, aw, ref_mask, options, thresholds, durat
     np.testing.assert_array_equal(candidates[0],data.candidate.values)
     common=candidates.all(axis=0)
     rows=[]; payload=[]
-    for mode in ('fixed_turnover','independent_turnover'):
-        for i,method in enumerate(METHODS):
+    for mode in modes:
+        for i,method in enumerate(methods):
             parent=common if mode=='fixed_turnover' else candidates[i]
             it,jf=np.nonzero(parent)
             observed=data.observed_ratio.values[parent]
@@ -68,17 +68,29 @@ def compare_window(data, codes, widths, aw, ref_mask, options, thresholds, durat
                 if key not in solves:
                     eps=np.nan
                     curve=np.full(len(grid),np.nan)
+                    profile={}
                     if mask.sum()>=options['min_bins']:
                         sub=[a[mask] for a in fields]
                         obs=np.log10(observed[mask])
+                        block=np.floor(elapsed[it[mask]]/spectral.bootstrap_block_sec).astype(int)
+                        nb=int(np.ceil(duration/spectral.bootstrap_block_sec))
+                        profile={}
                         def loss(e):
+                            if profiles and e in profile:
+                                ss,nn=profile[e]
+                                return np.sqrt(ss.sum()/nn.sum()) if nn.sum()==len(obs) else np.inf
                             pred=daw._evaluate_bins(sub,regimes[mask],e)[2]
-                            return daw._rms(obs-np.log10(pred)) if np.all(np.isfinite(pred)&(pred>0)) else np.inf
+                            valid=np.isfinite(pred)&(pred>0)
+                            if profiles:
+                                residual=obs[valid]-np.log10(pred[valid])
+                                profile[e]=(np.bincount(block[valid],weights=residual**2,minlength=nb),
+                                            np.bincount(block[valid],minlength=nb))
+                            return daw._rms(obs-np.log10(pred)) if valid.all() else np.inf
                         e,curve=kaw._minimize_epsilon(loss,grid)
                         if np.isfinite(loss(e)):
                             eps=e
                     run=mc._evaluation(eps,fields,regimes,observed,options,taylor_solution=taylor)
-                    solves[key]=(eps,curve,run)
+                    solves[key]=(eps,curve,run,profile)
                 return solves[key]
             meta=xr.Dataset(coords={'regime':list(turn.MODEL)})
             reference=np.full(len(it),np.nan)
@@ -103,7 +115,7 @@ def compare_window(data, codes, widths, aw, ref_mask, options, thresholds, durat
             jaccard=(overlap&packed_keep&ref_mask).sum()/union.sum() if union.any() else np.nan
             for fit_name,selected in ([('turnover',keep)] if mode=='fixed_turnover' else
                                       [('conventional',np.ones(len(it),bool)),('turnover',keep)]):
-                eps,curve,run=fit(selected)
+                eps,curve,run,profile=fit(selected)
                 k=run['k']; rhoe=data.rho_e_m.values[it]
                 coords={'theory':list(TH),'metric':['mean','sd','rmse','median','p15','p85','mad','offset_fraction','time_offset_mse']}
                 ds=xr.Dataset(dict(epsilon=eps,objective=('epsilon_trial',curve),initial_count=len(it),
@@ -132,7 +144,11 @@ def compare_window(data, codes, widths, aw, ref_mask, options, thresholds, durat
                     use=sp&mask
                     def q(a):
                         return np.percentile(a[np.isfinite(a)],[25,50,75]) if np.isfinite(a).any() else [np.nan]*3
-                    times=np.unique(it[final]); obs=aw.v_A_obs.values[times]
+                    times=np.unique(it[final])
+                    observed_speed = aw.v_A_obs
+                    if 'method' in observed_speed.dims:
+                        observed_speed = observed_speed.sel({'method': method})
+                    obs = observed_speed.values[times]
                     wave=run['wave'][use]
                     domain.append(classification.assign(residual=(('theory','metric'),r),
                         retained_fraction=n/len(it) if len(it) else np.nan,kinetic_fraction=nk/n if n else np.nan,
@@ -157,10 +173,20 @@ def compare_window(data, codes, widths, aw, ref_mask, options, thresholds, durat
                 raw['residual']=(('theory','time','freq'),pack(run['residual']))
                 raw['theory_eb']=(('time','freq'),pack(run['predicted']))
                 raw['aw_speed']=('time',v); raw['aw_adopted']=('time',adopt[i])
+                if profiles and profile:
+                    trials=sorted(profile)
+                    sums,counts=map(np.stack,zip(*(profile[e] for e in trials)))
+                    raw=raw.assign_coords(profile_epsilon=trials)
+                    raw['block_residual_squares']=(('profile_epsilon','block'),sums)
+                    raw['block_valid_count']=(('profile_epsilon','block'),counts)
+                    reconstructed=np.sqrt(sums.sum(axis=1)/np.maximum(counts.sum(axis=1),1))
+                    reconstructed[counts.sum(axis=1)!=selected.sum()]=np.inf
+                    np.testing.assert_allclose(reconstructed[np.searchsorted(trials,grid)],curve,atol=1e-12)
+
                 tag=f'{mode}/{method}/{fit_name}'
                 rows.append(ds.expand_dims(case=[tag])); payload.append(raw.expand_dims(case=[tag]))
     s=xr.concat(rows,dim='case',join='outer',data_vars='all')
-    b=xr.concat(payload,dim='case',data_vars='all').assign_coords(theory=list(TH))
+    b=xr.concat(payload,dim='case',data_vars='all',join='outer').assign_coords(theory=list(TH))
     for z in (s,b):
         z.coords.update({k:('case',[tag.split('/')[i] for tag in z.case.values])
                          for i,k in enumerate(('comparison_mode','aw_method','daw_method'))})
