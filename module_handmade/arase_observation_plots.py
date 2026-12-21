@@ -210,33 +210,66 @@ def save_velocity_frames(spacecraft, ions, relative, start, end, directory):
         return _save(fig, Path(directory), 'velocity_frames.png')
 
 
-def make_fac_orientation_angles_dsi(fac_z_dsi, singularity_tol=1e-10):
-    """FAC-ZのDSI XY平面からの仰角θと、+X→+Yの方位角ξ（degree）。"""
-    ez_da = fac_z_dsi.transpose('time', 'dsi_component').sel(dsi_component=['x', 'y', 'z'])
-    times = ez_da.time.values.astype('datetime64[ns]')
+def _aligned_fac_unit_vectors_dsi(fac_x_dsi, fac_y_dsi, fac_z_dsi):
+    """入力基底は変更せず、角度計算用に正規化・時刻整合・正規直交性を確認する。"""
+    axes = [a.transpose('time', 'dsi_component').sel(dsi_component=['x', 'y', 'z'])
+            for a in (fac_x_dsi, fac_y_dsi, fac_z_dsi)]
+    axes = xr.align(*axes, join='exact')
+    times = axes[0].time.values.astype('datetime64[ns]')
     if times.size == 0 or np.isnat(times).any() or np.any(np.diff(times) <= np.timedelta64(0, 'ns')):
         raise ValueError('FAC時刻は空でなく、NaTを含まず単調増加である必要がある。')
+    raw = np.stack([np.asarray(a.values, dtype=np.float64) for a in axes], axis=1)
+    norms = np.linalg.norm(raw, axis=2)
+    finite = np.isfinite(raw).all(axis=(1, 2)) & np.isfinite(norms).all(axis=1) & (norms > 0).all(axis=1)
+    unit = np.full_like(raw, np.nan)
+    unit[finite] = raw[finite] / norms[finite, :, None]
+    valid = np.zeros(times.size, dtype=bool)
+    # 正規化後も非直交・左手系である入力から方向角を作らない。
+    if finite.any():
+        gram = unit[finite] @ np.swapaxes(unit[finite], 1, 2)
+        valid[finite] = (np.max(np.abs(gram - np.eye(3)), axis=(1, 2)) <= 1e-6)
+        valid[finite] &= np.linalg.det(unit[finite]) > 0
+    unit[~valid] = np.nan
+    return unit, valid, times
+
+
+def make_fac_orientation_angles_dsi(fac_x_dsi, fac_y_dsi, fac_z_dsi, singularity_tol=1e-10):
+    """FAC3軸から仰角θ、最小回転後の方位角ξ、補助基底での投影方向ζを求める。"""
     if not np.isfinite(singularity_tol) or not 0 < singularity_tol < 1:
         raise ValueError('singularity_tolは0より大きく1未満を指定する。')
-    raw = np.asarray(ez_da.values, dtype=np.float64)
-    norm = np.linalg.norm(raw, axis=1)
-    valid = np.isfinite(raw).all(axis=1) & np.isfinite(norm) & (norm > 0)
-    ez = np.full_like(raw, np.nan)
-    ez[valid] = raw[valid] / norm[valid, None]
-    theta = np.rad2deg(np.arcsin(np.clip(ez[:, 2], -1., 1.)))
-    # XY投影が消える場合、仰角は±90°だが方位角は定義できない。
-    xi_valid = valid & (np.hypot(ez[:, 0], ez[:, 1]) > singularity_tol)
+    unit, valid, times = _aligned_fac_unit_vectors_dsi(fac_x_dsi, fac_y_dsi, fac_z_dsi)
+    x, y, z = unit[:, 0], unit[:, 1], unit[:, 2]
+    theta = np.rad2deg(np.arcsin(np.clip(z[:, 2], -1., 1.)))
+    xi_y, xi_x = x[:, 1] - y[:, 0], x[:, 0] + y[:, 1]
+    xi_norm = np.hypot(xi_y, xi_x)
+    zeta_norm = np.hypot(x[:, 2], y[:, 2])
+    xi_singular = valid & (xi_norm <= singularity_tol)
+    zeta_singular = valid & (zeta_norm <= singularity_tol)
+    xi_defined = valid & (xi_norm > singularity_tol)
+    zeta_defined = valid & (zeta_norm > singularity_tol)
     xi = np.full(theta.shape, np.nan)
-    azimuth_deg = np.rad2deg(np.arctan2(ez[xi_valid, 1], ez[xi_valid, 0]))
-    xi[xi_valid] = azimuth_deg % 360.
+    zeta = np.full(theta.shape, np.nan)
+    xi[xi_defined] = np.rad2deg(np.arctan2(xi_y[xi_defined], xi_x[xi_defined])) % 360.
+    zeta[zeta_defined] = np.rad2deg(np.arctan2(-y[zeta_defined, 2], -x[zeta_defined, 2])) % 360.
+    # 微小な負角の丸めで上端になった場合も[0, 360)に収める。
+    xi[xi >= 360.] = 0.
+    zeta[zeta >= 360.] = 0.
     angles = xr.Dataset(
-        {'theta_deg': ('time', theta), 'xi_deg': ('time', xi)},
-        coords={'time': ez_da.time.values},
+        {'theta_deg': ('time', theta), 'xi_deg': ('time', xi), 'zeta_deg': ('time', zeta)},
+        coords={
+            'time': times,
+            # 診断用座標。点線補間で通常欠損と幾何学的特異点を区別する。
+            'basis_valid': ('time', valid),
+            'xi_singular': ('time', xi_singular),
+            'zeta_singular': ('time', zeta_singular),
+        },
         attrs={
             'coordinate_system': 'DSI',
-            'definition_id': 'dsi_xy_elevation_azimuth_auto_v2',
-            'definition': 'theta=asin(e_z.DSI_Z); xi=atan2(e_z.DSI_Y, e_z.DSI_X) degrees mod 360; display branch chosen per analysis window',
+            'definition_id': 'dsi_fac_minimal_rotation_xi_zeta_0_360_v3',
+            'definition': 'theta=asin(z_Z); xi=atan2(x_Y-y_X,x_X+y_Y); zeta=atan2(-y_Z,-x_Z)',
+            'periodic_angle_mapping': 'rad2deg(angle_rad) % 360',
             'singularity_tol': singularity_tol,
+            'basis_orthogonality_atol': 1e-6,
         },
     )
     angles.theta_deg.attrs = {
@@ -244,35 +277,80 @@ def make_fac_orientation_angles_dsi(fac_z_dsi, singularity_tol=1e-10):
         'description': 'Signed elevation of FAC-Z above DSI XY plane; positive toward +Z',
     }
     angles.xi_deg.attrs = {
-        'units': 'degree', 'valid_range': [0., 360.],
-        'description': 'Azimuth of FAC-Z projected onto DSI XY plane in [0, 360) degrees; positive from +X toward +Y',
+        'units': 'degree', 'valid_range': [0., 360.], 'upper_bound_exclusive': True,
+        'description': 'Azimuth of FAC-X after the minimal rotation aligning FAC-Z with DSI +Z',
     }
+    angles.zeta_deg.attrs = {
+        'units': 'degree', 'valid_range': [0., 360.], 'upper_bound_exclusive': True,
+        'description': 'Horizontal projection direction of FAC-Z in the auxiliary basis defined by xi',
+    }
+    angles.basis_valid.attrs['description'] = 'Finite, nonzero, right-handed orthonormal FAC basis after normalization'
+    angles.xi_singular.attrs['description'] = 'Valid basis with hypot(x_Y-y_X,x_X+y_Y) <= singularity_tol'
+    angles.zeta_singular.attrs['description'] = 'Valid basis with hypot(x_Z,y_Z) <= singularity_tol'
     return angles
 
 
-def xi_for_plot_window(xi):
-    """最大の方位角の空隙に境界を置く。全周を回る場合は連続角に展開する。"""
-    values = np.asarray(xi, dtype=float)
-    finite = np.isfinite(values)
-    if not finite.any():
-        raise ValueError('表示期間に有効な方位角がない。')
-    circular = values[finite] % 360.
-    ordered = np.unique(circular)
-    gaps = np.diff(np.r_[ordered, ordered[0] + 360.])
-    gap_index = int(np.argmax(gaps))
-    minimum_span = 360. - gaps[gap_index]
-    lower = 0.
-    if np.ptp(circular) > minimum_span + 1e-8:
-        lower = (ordered[gap_index] + gaps[gap_index] / 2.) % 360.
-        if lower > 180.:
-            lower -= 360.
-    displayed = np.full_like(values, np.nan)
-    displayed[finite] = (circular - lower) % 360. + lower
-    # 周回により単一の360°区間で連続表示できない場合。
-    if np.any(np.abs(np.diff(displayed[finite])) > 180.):
-        displayed[finite] = np.rad2deg(np.unwrap(np.deg2rad(displayed[finite])))
-        return displayed, None
-    return displayed, (lower, lower + 360.)
+def validate_fac_orientation_reconstruction_dsi(fac_x_dsi, fac_y_dsi, fac_z_dsi, angles, atol=1e-6):
+    """3角度から再構成して基底・旧θ・特異点ノルムの恒等式を検証する。"""
+    if angles.attrs.get('definition_id') != 'dsi_fac_minimal_rotation_xi_zeta_0_360_v3':
+        raise ValueError('方向角の定義が旧版。角度計算セルを再実行する。')
+    unit, valid, times = _aligned_fac_unit_vectors_dsi(fac_x_dsi, fac_y_dsi, fac_z_dsi)
+    if not np.array_equal(angles.time.values, times):
+        raise ValueError('検証対象のFACと方向角の時刻が一致しない。')
+    theta_old = np.rad2deg(np.arcsin(np.clip(unit[:, 2, 2], -1., 1.)))
+    np.testing.assert_allclose(angles.theta_deg.values[valid], theta_old[valid], atol=0, rtol=0)
+    joint = valid & np.isfinite(angles.to_array().transpose('time', 'variable').values).all(axis=1)
+    report = {'n_basis_valid': int(valid.sum()), 'n_reconstructed': int(joint.sum()),
+              'n_xi_singular': int(angles.xi_singular.sum()),
+              'n_zeta_singular': int(angles.zeta_singular.sum()),
+              'theta_old_max_abs_error_deg': 0. if valid.any() else None,
+              'max_abs_component_error': None}
+    if valid.any():
+        xi_norm = np.hypot(unit[valid, 0, 1] - unit[valid, 1, 0], unit[valid, 0, 0] + unit[valid, 1, 1])
+        zeta_norm = np.hypot(unit[valid, 0, 2], unit[valid, 1, 2])
+        theta_valid = np.deg2rad(angles.theta_deg.values[valid])
+        np.testing.assert_allclose(xi_norm, 1 + np.sin(theta_valid), atol=atol, rtol=0)
+        np.testing.assert_allclose(zeta_norm, np.cos(theta_valid), atol=atol, rtol=0)
+    if joint.any():
+        theta, xi, zeta = [np.deg2rad(angles[key].values[joint]) for key in ('theta_deg', 'xi_deg', 'zeta_deg')]
+        zero = np.zeros_like(xi)
+        x0 = np.stack([np.cos(xi), np.sin(xi), zero], axis=1)
+        y0 = np.stack([-np.sin(xi), np.cos(xi), zero], axis=1)
+        Z = np.array([0., 0., 1.])
+        h = np.cos(zeta)[:, None] * x0 + np.sin(zeta)[:, None] * y0
+        z_reconstructed = np.cos(theta)[:, None] * h + np.sin(theta)[:, None] * Z
+        x_reconstructed = x0 + ((np.sin(theta) - 1) * np.cos(zeta))[:, None] * h - (np.cos(theta) * np.cos(zeta))[:, None] * Z
+        y_reconstructed = y0 + ((np.sin(theta) - 1) * np.sin(zeta))[:, None] * h - (np.cos(theta) * np.sin(zeta))[:, None] * Z
+        errors = []
+        for index, reconstructed in enumerate((x_reconstructed, y_reconstructed, z_reconstructed)):
+            expected = unit[joint, index]
+            np.testing.assert_allclose(reconstructed, expected, atol=atol, rtol=0)
+            errors.append(float(np.max(np.abs(reconstructed - expected))))
+        report['max_abs_component_error'] = max(errors)
+    # 全時刻が特異点でも他のパネルを妨げず、スキップ件数を報告する。
+    return report
+
+
+def fac_orientation_angle_limits_dsi(angles, time_start, time_end, padding_fraction=0.05, min_padding_deg=0.5):
+    """区間内の有限値から全フレーム共通の範囲を作る。全不定の角度は物理範囲を使う。"""
+    if angles.attrs.get('definition_id') != 'dsi_fac_minimal_rotation_xi_zeta_0_360_v3':
+        raise ValueError('方向角の定義が旧版。角度計算セルを再実行する。')
+    if not np.isfinite(padding_fraction) or not np.isfinite(min_padding_deg) or padding_fraction < 0 or min_padding_deg <= 0:
+        raise ValueError('余白率は非負の有限値、最小余白は正の有限値にする。')
+    selected = angles.sel(time=slice(time_start, time_end))
+    if selected.sizes['time'] == 0:
+        raise ValueError('指定時間範囲に方向角の時刻がない。')
+    limits = {}
+    for key, physical_range in (('theta_deg', (-90., 90.)), ('xi_deg', (0., 360.)), ('zeta_deg', (0., 360.))):
+        values = selected[key].values
+        values = values[np.isfinite(values)]
+        if values.size == 0:
+            limits[key] = physical_range
+            continue
+        low, high = float(values.min()), float(values.max())
+        pad = max((high - low) * padding_fraction, min_padding_deg)
+        limits[key] = (max(physical_range[0], low - pad), min(physical_range[1], high + pad))
+    return limits
 
 
 def setup_polar_ax(ax, horizontal, vertical):
@@ -328,61 +406,74 @@ def angle_line_with_breaks(times, values, wrapped=False):
 
 
 def add_orientation_time_series(fig, gridspec, snapshot_time, angles, time_range=None, angle_limits=None):
-    if angles.attrs.get('definition_id') != 'dsi_xy_elevation_azimuth_auto_v2':
-        raise ValueError('角度の定義が旧版。DSI XY基準の角度計算セルを再実行する。')
+    """DSI基準のθ・ξ・ζを、固定した周期範囲と共有時間軸で描く。"""
+    if angles.attrs.get('definition_id') != 'dsi_fac_minimal_rotation_xi_zeta_0_360_v3':
+        raise ValueError('方向角の定義が旧版。DSIのFAC3軸から方向角を再計算する。')
+    if any(key not in angles for key in ('theta_deg', 'xi_deg', 'zeta_deg')):
+        raise ValueError('θ・ξ・ζを含むDatasetが必要。')
     if time_range is not None:
         angles = angles.sel(time=slice(*time_range))
         if angles.sizes['time'] == 0:
-            raise ValueError('指定時間範囲に角度データがない。')
-    angles = angles.copy()
-    xi_values = angles.xi_deg.values
-    xi_display, xi_branch = (xi_for_plot_window(xi_values) if np.isfinite(xi_values).any()
-                             else (xi_values, None))
-    angles['xi_deg'] = ('time', xi_display)
+            raise ValueError('指定時間範囲に方向角の時刻がない。')
+    if angle_limits is None:
+        angle_limits = fac_orientation_angle_limits_dsi(angles, angles.time.values[0], angles.time.values[-1])
+    if any(key not in angle_limits for key in ('theta_deg', 'xi_deg', 'zeta_deg')):
+        raise ValueError('θ・ξ・ζの共通縦軸範囲が必要。')
     ax_theta = fig.add_subplot(gridspec[1, :])
     ax_xi = fig.add_subplot(gridspec[2, :], sharex=ax_theta)
+    ax_zeta = fig.add_subplot(gridspec[3, :], sharex=ax_theta)
     for ax, key, color, panel, ylabel in (
-        (ax_theta, 'theta_deg', 'tab:blue', '(d)', r'$\theta_{\mathrm{spin},0}$ $[\mathrm{deg}]$'),
-        (ax_xi, 'xi_deg', 'tab:orange', '(e)', r'$\xi_{\mathrm{spin},0}$ $[\mathrm{deg}]$'),
+        (ax_theta, 'theta_deg', 'tab:blue', '(j)', r'$\theta$ [deg]'),
+        (ax_xi, 'xi_deg', 'tab:orange', '(k)', r'$\xi$ [deg]'),
+        (ax_zeta, 'zeta_deg', 'tab:purple', '(l)', r'$\zeta$ [deg]'),
     ):
-        t, values = angle_line_with_breaks(angles.time.values, angles[key].values, wrapped=False)
+        # ξ・ζはともに0°/360°で線を切り、時間欠損も接続しない。
+        t, values = angle_line_with_breaks(angles.time.values, angles[key].values,
+                                          wrapped=key in ('xi_deg', 'zeta_deg'))
         ax.plot(t, values, color=color, lw=1.2)
         ax.axvline(snapshot_time, color='red', linestyle='--', lw=1.5)
         ax.set_ylabel(ylabel)
-        if angle_limits is not None:
-            ax.set_ylim(*angle_limits[key])
+        ax.set_ylim(*angle_limits[key])
+        ax.yaxis.set_major_locator(mpl.ticker.MaxNLocator(nbins=5))
+        ax.ticklabel_format(axis='y', style='plain', useOffset=False)
         ax.minorticks_on()
         ax.grid(True, which='both', alpha=0.3)
         ax.text(0.01, 0.96, panel, transform=ax.transAxes, ha='left', va='top', fontweight='bold')
-    for ax in (ax_theta, ax_xi):
-        ax.yaxis.set_major_locator(mpl.ticker.MaxNLocator(nbins=5))
-        ax.ticklabel_format(axis='y', style='plain', useOffset=False)
+        if not np.isfinite(angles[key].values).any():
+            ax.text(0.5, 0.5, 'No defined angles in this interval', transform=ax.transAxes,
+                    ha='center', va='center', color='gray', fontsize=11)
     if time_range is not None:
-        ax_xi.set_xlim(*time_range)
+        ax_zeta.set_xlim(*time_range)
     elif angles.sizes['time'] > 1:
-        ax_xi.set_xlim(angles.time.values[0], angles.time.values[-1])
+        ax_zeta.set_xlim(angles.time.values[0], angles.time.values[-1])
     locator = mdates.AutoDateLocator(minticks=4, maxticks=10, tz='UTC')
-    ax_xi.xaxis.set_major_locator(locator)
-    ax_xi.xaxis.set_major_formatter(mdates.ConciseDateFormatter(locator, tz='UTC'))
-    ax_theta.tick_params(axis='x', labelbottom=False)
-    ax_xi.set_xlabel('Time [UTC]')
-    return ax_theta, ax_xi
+    ax_zeta.xaxis.set_major_locator(locator)
+    ax_zeta.xaxis.set_major_formatter(mdates.ConciseDateFormatter(locator, tz='UTC'))
+    for ax in (ax_theta, ax_xi):
+        ax.tick_params(axis='x', which='both', labelbottom=False)
+        ax.xaxis.get_offset_text().set_visible(False)
+    ax_zeta.set_xlabel('Time [UTC]')
+    return ax_theta, ax_xi, ax_zeta
 
 
 def make_fac_dsi_figure(matrix, it, angles, style='polar', time_range=None, angle_limits=None):
-    """上段(a)-(c): FAC基底、中段(d): θ、下段(e): ξ。"""
+    """上段(g)-(i): FAC基底、下の3段(j)-(l): θ・ξ・ζ。"""
     if style not in ('polar', 'cartesian'):
         raise ValueError("styleは'polar'または'cartesian'を指定する。")
     if time_range is None:
         time_range = (matrix.time.values[0], matrix.time.values[-1])
+    if angles.attrs.get('definition_id') != 'dsi_fac_minimal_rotation_xi_zeta_0_360_v3':
+        raise ValueError('方向角の定義が旧版。DSIのFAC3軸から方向角を再計算する。')
+    if not np.array_equal(matrix.time.values, angles.time.values):
+        raise ValueError('FAC行列と方向角の時刻が一致しない。')
     vectors = matrix.isel(time=it).transpose('fac_component', 'dsi_component').values
     if not np.isfinite(vectors).all():
         raise ValueError('FAC basis contains invalid values.')
-    fig = plt.figure(figsize=(16, 11), layout='constrained')
+    fig = plt.figure(figsize=(16, 13.3), layout='constrained')
     fig.get_layout_engine().set(h_pad=0.12, w_pad=0.08)
-    gs = fig.add_gridspec(3, 3, height_ratios=[2.8, 1, 1], hspace=0.10)
+    gs = fig.add_gridspec(4, 3, height_ratios=[2.8, 1, 1, 1], hspace=0.10)
     snapshot_time = matrix.time.values[it]
-    for col, ((i, j), panel) in enumerate(zip(((0, 1), (0, 2), (1, 2)), ('(a)', '(b)', '(c)'))):
+    for col, ((i, j), panel) in enumerate(zip(((0, 1), (0, 2), (1, 2)), ('(g)', '(h)', '(i)'))):
         ax = fig.add_subplot(gs[0, col], projection='polar' if style == 'polar' else None)
         horizontal, vertical = 'XYZ'[i], 'XYZ'[j]
         if style == 'polar':
@@ -439,7 +530,7 @@ def select_minute_frames(times, tolerance_sec=None, target_start=None, target_en
 
 def save_fac_basis(matrix, start, end, directory, *, every_minute=True, midpoint=True,
                    style='polar', tolerance_sec=None, angle_limits=None):
-    """Restore original polar (or Cartesian) basis figures and minute selection."""
+    """Save six-panel DSI orientation figures with the original filenames and frame selection."""
     start, end = np.datetime64(start, 'ns'), np.datetime64(end, 'ns')
     sample = matrix.transpose('time', 'dsi_component', 'fac_component').sel(
         dsi_component=list('xyz'), fac_component=list('xyz'), time=slice(start, end))
@@ -449,7 +540,18 @@ def save_fac_basis(matrix, start, end, directory, *, every_minute=True, midpoint
     if not points.size:
         print('No valid FAC basis in the analysis interval.')
         return []
-    angles = make_fac_orientation_angles_dsi(sample.sel(fac_component='z', drop=True))
+    axes = [sample.sel(fac_component=axis, drop=True) for axis in 'xyz']
+    angles = make_fac_orientation_angles_dsi(*axes)
+    valid &= angles.basis_valid.values
+    points = np.flatnonzero(valid)
+    if not points.size:
+        print('No valid right-handed orthonormal FAC basis in the analysis interval.')
+        return []
+    validation = validate_fac_orientation_reconstruction_dsi(*axes, angles)
+    print(f'FAC orientation validation (DSI): {validation}')
+    # 全フレームで同じ区間・同じ縦軸範囲を使う。全不定の角度も描画を続行する。
+    if angle_limits is None:
+        angle_limits = fac_orientation_angle_limits_dsi(angles, start, end)
     targets = []
     if midpoint:
         center = start + (end - start) // 2
