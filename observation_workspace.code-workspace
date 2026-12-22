@@ -11,6 +11,9 @@
         }
     ],
     "settings": {
+        "python.analysis.exclude": [
+            "${workspaceFolder:observation_data}"
+        ],
         "files.exclude": {
             "**/.venv_pyspedas": true,
             "**/__pycache__": true,
